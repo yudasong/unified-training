@@ -30,11 +30,14 @@ Consumption modes:
     target token fraction (constant or scheduled), see ``build_unified_datasets``.
 """
 
+
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -213,15 +216,21 @@ class StreamingEpisodeDataset(Dataset):
         initial_trainer_step: int = 0,
         expected_vocab_size: int = 0,
         without_replacement: bool = False,
+        auto_rescan: bool = True,
+        allowed_round_keys: set[tuple[int, str]] | None = None,
+        consume_once: bool = False,
+        target_pool_rows: int = 0,
+        initial_consumed_state: Mapping[str, object] | None = None,
     ) -> None:
         # Canonicalize once so exclusion keys built from Round.round_dir.resolve()
-        # still match when the supplied parent traverses a symlink.
+        # still match when the supplied parent traverses a symlink (e.g. /eagle).
         self._parents = [str(Path(parent).resolve()) for parent in parent_dirs]
         self._seq_length = seq_length
         self._total_samples = max(int(total_samples), 1)
         self._seed = seed
         self._pad = pad_token_id
         self._rescan_every = max(int(rescan_every), 1)
+        self._auto_rescan = bool(auto_rescan)
         self._exclude = exclude
         self._recency_window = max(int(recency_window), 0)
         # Policy-age eligibility (UNIFIED_MAX_POLICY_AGE_STEPS): a round is usable
@@ -242,24 +251,92 @@ class StreamingEpisodeDataset(Dataset):
         self._age_allowed: frozenset[int] | None = None
         self._expected_vocab = int(expected_vocab_size)
         self._without_replacement = bool(without_replacement)
+        self._consume_once = bool(consume_once)
+        self._target_pool_rows = max(int(target_pool_rows), 0)
+        if self._consume_once and not self._strict_policy_age:
+            raise ValueError("consume_once requires strict_policy_age")
+        if self._consume_once and self._target_pool_rows <= 0:
+            raise ValueError("consume_once requires positive target_pool_rows")
+        self._consumed_rounds: set[str] = set()
+        self._consumed_partial: dict[str, set[int]] = {}
+        if initial_consumed_state:
+            raw_rounds = initial_consumed_state.get("consumed_rounds", ())
+            if isinstance(raw_rounds, (list, tuple, set)):
+                self._consumed_rounds = {str(r) for r in raw_rounds}
+            raw_partial = initial_consumed_state.get("consumed_partial", {})
+            if isinstance(raw_partial, Mapping):
+                self._consumed_partial = {
+                    str(k): {int(ep) for ep in v}
+                    for k, v in raw_partial.items()
+                    if v
+                }
+        self._rank_scan_start: dict[int, int] = {}
+        self._rank_rounds_cache: tuple[int, dict[int, list[int]], int | None] | None = None
+        self._pending_pool_positions: list[int] | None = None
         self._perm_cache: tuple[tuple[int, int], np.ndarray] | None = None
         self._rounds: list[Round] = []
         self._refs: list[tuple[int, int]] = []
         self._round_first_ref: list[int] = []  # _refs index where each round's refs begin
         self._eligible_refs: list[tuple[int, int]] = []
+        # Counts pool changes in THIS process only. Two trainer ranks can count differently
+        # (one rescan sees an intermediate pool the other does not), so it must not seed
+        # anything that the ranks have to agree on; it only invalidates local caches.
         self._eligible_revision = 0
+        # Content digest of the eligible pool (round directory names + episode indices).
+        # Ranks that see the same pool get the same digest whatever their rescan history,
+        # so the without-replacement shuffle is keyed by it (see __getitem__).
+        self._eligible_digest = 0
+        # Identities of the rows fetched while a consumption record is open (used by
+        # fetch_fresh_batch to check that the ranks' slices of a batch are disjoint).
+        self._consumed_ids: list[int] | None = None
         self._seen: set[str] = set()
+        self._seen_round_keys: set[tuple[int, str]] = set()
         self._fetches = 0
-        self.rescan()
+        self.rescan(allowed_round_keys=allowed_round_keys)
         if not self._refs and not self._strict_policy_age:
             raise ValueError(f"no finalized rounds under {self._parents} (and none excluded-adjacent)")
 
-    def rescan(self) -> int:
-        """Fold any newly finalized rounds into the pool; returns #episodes added."""
+    def set_auto_rescan(self, enabled: bool) -> None:
+        """Enable or disable periodic rescans inside ``__getitem__``.
+
+        Step-driven trainers disable mid-batch rescans and invoke collective
+        step-boundary rescans instead so all DDP ranks stay on one pool.
+        """
+        self._auto_rescan = bool(enabled)
+
+    def scan_new_round_keys(self) -> list[tuple[int, str]]:
+        """Return visible finalized ``(parent_idx, round_name)`` keys not yet folded."""
+        import os
+
+        found: list[tuple[int, str]] = []
+        for parent_idx, parent in enumerate(self._parents):
+            try:
+                entries = sorted(os.listdir(parent), key=round_order_key)
+            except FileNotFoundError:
+                continue
+            for name in entries:
+                if name.startswith("."):
+                    continue
+                key = (parent_idx, name)
+                if key in self._seen_round_keys:
+                    continue
+                path = os.path.abspath(os.path.join(parent, name))
+                if path in self._seen or not is_round_dir(path):
+                    continue
+                found.append(key)
+        return found
+
+    def rescan(self, *, allowed_round_keys: set[tuple[int, str]] | None = None) -> int:
+        """Fold any newly finalized rounds into the pool; returns #episodes added.
+
+        When ``allowed_round_keys`` is provided, only ``(parent_idx, name)`` keys in
+        that set are folded; skipped rounds are NOT marked seen, so a later collective
+        rescan can fold them once every trainer rank sees them.
+        """
         import os
 
         added = 0
-        for parent in self._parents:
+        for parent_idx, parent in enumerate(self._parents):
             try:
                 entries = sorted(os.listdir(parent), key=round_order_key)
             except FileNotFoundError:
@@ -269,6 +346,9 @@ class StreamingEpisodeDataset(Dataset):
                 # before atomically renaming it to its visible round name.  A staging
                 # directory is therefore not a published round even when DONE exists.
                 if name.startswith("."):
+                    continue
+                key = (parent_idx, name)
+                if allowed_round_keys is not None and key not in allowed_round_keys:
                     continue
                 path = os.path.abspath(os.path.join(parent, name))
                 if path in self._seen or not is_round_dir(path):
@@ -292,6 +372,7 @@ class StreamingEpisodeDataset(Dataset):
                         self._refs.append((ri, e))
                         added += 1
                 self._seen.add(path)
+                self._seen_round_keys.add(key)
         if added:
             self._refresh_eligible_refs()
             print(f"[unified] stream: +{added} episodes ({len(self._refs)} total from {len(self._rounds)} rounds)")
@@ -361,9 +442,12 @@ class StreamingEpisodeDataset(Dataset):
 
         An unchanged pool retains its shuffle revision and cached permutation.
         """
-        if self._strict_policy_age and self._trainer_step == int(step):
+        new_step = int(step)
+        if self._strict_policy_age and self._trainer_step == new_step:
             return
-        self._trainer_step = int(step)
+        if self._trainer_step is not None and new_step < self._trainer_step:
+            self._rank_scan_start.clear()
+        self._trainer_step = new_step
         if self._max_policy_age <= 0:
             return
         allowed = self._age_allowed_rounds()
@@ -412,7 +496,82 @@ class StreamingEpisodeDataset(Dataset):
             self._round_versions[round_index] = versions
         return self._round_versions[round_index]
 
+    def _rank_rounds_by_order(self) -> tuple[dict[int, list[int]], int | None]:
+        """Cache per-rank round indices sorted in ascending logical order."""
+        n_rounds = len(self._rounds)
+        if self._rank_rounds_cache is not None and self._rank_rounds_cache[0] == n_rounds:
+            return self._rank_rounds_cache[1], self._rank_rounds_cache[2]
+        by_rank: dict[int, list[int]] = {}
+        worlds: set[int] = set()
+        for round_index, rnd in enumerate(self._rounds):
+            try:
+                rank = int(rnd.manifest["generator_rank"])
+                world = int(rnd.manifest["generator_world"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if world > 0 and 0 <= rank < world:
+                by_rank.setdefault(rank, []).append(round_index)
+                worlds.add(world)
+        world_val = next(iter(worlds)) if len(worlds) == 1 else None
+        for rank in by_rank:
+            by_rank[rank].sort(
+                key=lambda ri: (round_order_key(self._rounds[ri].round_dir.name), ri)
+            )
+        self._rank_rounds_cache = (n_rounds, by_rank, world_val)
+        return by_rank, world_val
+
     def _strict_eligible_refs(self, allowed: frozenset[int]) -> list[tuple[int, int]]:
+        if self._consume_once:
+            by_rank, world = self._rank_rounds_by_order()
+            if world is None:
+                return []
+            assert self._trainer_step is not None
+            cutoff = max(0, self._trainer_step - self._max_policy_age)
+            need_per_rank = max(1, math.ceil(self._target_pool_rows / world))
+            refs_by_rank: dict[int, list[tuple[int, int]]] = {}
+            for rank in range(world):
+                rank_rounds = by_rank.get(rank, ())
+                if not rank_rounds:
+                    return []
+                pos = self._rank_scan_start.get(rank, 0)
+                while pos < len(rank_rounds):
+                    ri = rank_rounds[pos]
+                    rname = self._rounds[ri].round_dir.name
+                    if rname in self._consumed_rounds:
+                        pos += 1
+                        continue
+                    vers = self._known_round_versions(ri)
+                    if len(vers) == 0 or int(vers[-1]) < cutoff:
+                        pos += 1
+                        continue
+                    break
+                self._rank_scan_start[rank] = pos
+                collected: list[tuple[int, int]] = []
+                for ri in rank_rounds[pos:]:
+                    if ri not in allowed:
+                        continue
+                    rname = self._rounds[ri].round_dir.name
+                    if rname in self._consumed_rounds:
+                        continue
+                    partial = self._consumed_partial.get(rname)
+                    versions = self._rounds[ri].index["policy_version"]
+                    for ref in self._round_refs(ri):
+                        if partial is not None and ref[1] in partial:
+                            continue
+                        if cutoff <= int(versions[ref[1]]) <= self._trainer_step:
+                            collected.append(ref)
+                            if len(collected) == need_per_rank:
+                                break
+                    if len(collected) == need_per_rank:
+                        break
+                if len(collected) < need_per_rank:
+                    return []
+                refs_by_rank[rank] = collected
+            return [
+                ref for rank in range(world)
+                for ref in refs_by_rank[rank][:need_per_rank]
+            ]
+
         # Establish the generator topology from all folded rounds, including stale
         # ones. Otherwise a missing fresh rank could silently shrink the world.
         metadata: dict[int, tuple[int, int]] = {}
@@ -523,6 +682,12 @@ class StreamingEpisodeDataset(Dataset):
             self._eligible_revision += 1
             self._perm_cache = None
         self._eligible_refs = next_refs
+        # Same pool on every rank -> same digest -> same shuffle (63-bit so it fits int64
+        # for the cross-rank check in freshness_batch._global_identity).
+        digest = hashlib.sha256()
+        for round_index, episode in self._eligible_refs:
+            digest.update(f"{self._rounds[round_index].round_dir.name}:{episode}\n".encode())
+        self._eligible_digest = int.from_bytes(digest.digest()[:8], "big") >> 1  # < 2**63
         # Drop ineligible rounds' payload memmaps: each open round pins two file
         # descriptors, and a run that streams rounds for hours exhausts the
         # process fd limit if every round it ever folded stays open. Payloads
@@ -532,9 +697,114 @@ class StreamingEpisodeDataset(Dataset):
             if round_index not in keep and rnd.tokens is not None:
                 rnd.release()
 
+    @property
+    def eligible_digest(self) -> int:
+        """Content digest of the eligible pool (same pool on two ranks -> same value)."""
+        return self._eligible_digest
+
+    def begin_consumption_record(self) -> None:
+        """Start recording the identity of every row fetched (for the cross-rank batch check)."""
+        self._consumed_ids = []
+        self._pending_pool_positions = []
+
+    def end_consumption_record(self) -> list[int]:
+        """Stop recording; return one stable 63-bit identity per fetched row, in order."""
+        ids, self._consumed_ids = self._consumed_ids or [], None
+        return ids
+
+    def end_consumption_positions(self) -> list[int]:
+        """Return and clear the eligible-pool positions fetched since begin_consumption_record."""
+        pos, self._pending_pool_positions = self._pending_pool_positions or [], None
+        return pos
+
+    def commit_consumed_positions(self, positions: Iterable[int]) -> None:
+        """Permanently mark the globally admitted eligible-pool positions as consumed."""
+        if not self._consume_once:
+            return
+        touched: dict[str, int] = {}
+        n = len(self._eligible_refs)
+        for pos in set(int(p) for p in positions):
+            if not 0 <= pos < n:
+                continue
+            ri, ep = self._eligible_refs[pos]
+            rname = self._rounds[ri].round_dir.name
+            if rname in self._consumed_rounds:
+                continue
+            self._consumed_partial.setdefault(rname, set()).add(ep)
+            touched[rname] = ri
+        for rname, ri in touched.items():
+            partial = self._consumed_partial.get(rname)
+            if partial is not None and len(partial) >= len(self._round_refs(ri)):
+                self._consumed_rounds.add(rname)
+                del self._consumed_partial[rname]
+        self._refresh_eligible_refs()
+
+    def export_consumed_state(self) -> dict[str, object]:
+        """Serialize consume-once state for checkpointing across resumes."""
+        return {
+            "schema_version": 1,
+            "consumed_rounds": sorted(self._consumed_rounds),
+            "consumed_partial": {
+                k: sorted(v) for k, v in sorted(self._consumed_partial.items()) if v
+            },
+        }
+
+    def export_backpressure_progress(
+        self,
+        *,
+        next_step: int,
+        max_policy_age_steps: int,
+        target_eps_per_rank: int,
+        generator_world: int,
+    ) -> dict[str, object]:
+        """Compact O(1)-size progress payload for generator backpressure."""
+        by_rank, _ = self._rank_rounds_by_order()
+        cutoff = max(0, int(next_step) - int(max_policy_age_steps))
+        watermark_by_rank: dict[str, int] = {}
+        consumed_above_wm: list[str] = []
+        for rank in range(max(int(generator_world), 1)):
+            batches_seen: dict[int, tuple[str, int]] = {}
+            for ri in by_rank.get(rank, ()):
+                rnd = self._rounds[ri]
+                lb = rnd.manifest.get("local_batch")
+                if lb is None:
+                    continue
+                batches_seen[int(lb)] = (rnd.round_dir.name, ri)
+            wm = -1
+            while (wm + 1) in batches_seen:
+                rname, ri = batches_seen[wm + 1]
+                vers = self._known_round_versions(ri)
+                expired = len(vers) == 0 or int(vers[-1]) < cutoff
+                if rname in self._consumed_rounds or expired:
+                    wm += 1
+                else:
+                    break
+            watermark_by_rank[str(rank)] = wm
+            for lb, (rname, _ri) in batches_seen.items():
+                if lb > wm and rname in self._consumed_rounds:
+                    consumed_above_wm.append(rname)
+        holdout_counts: dict[str, int] = {}
+        for rpath, _ep in self._exclude:
+            rname = Path(rpath).name
+            holdout_counts[rname] = holdout_counts.get(rname, 0) + 1
+        return {
+            "schema_version": 1,
+            "next_step": int(next_step),
+            "max_policy_age_steps": int(max_policy_age_steps),
+            "target_eps_per_rank": int(target_eps_per_rank),
+            "watermark_batch_by_rank": watermark_by_rank,
+            "consumed_above_wm": sorted(consumed_above_wm),
+            "partial_counts": {
+                k: len(v) for k, v in sorted(self._consumed_partial.items()) if v
+            },
+            "holdout_counts": dict(sorted(holdout_counts.items())),
+        }
+
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         self._fetches += 1
-        if self._fetches % self._rescan_every == 0:
+        # In strict mode (and step-driven training with auto_rescan=False) rescans happen
+        # only at step boundaries so the pool cannot change mid-batch on one rank.
+        if self._auto_rescan and self._fetches % self._rescan_every == 0 and not self._strict_policy_age:
             self.rescan()
         refs = self._eligible_refs
         n = len(refs)
@@ -548,20 +818,40 @@ class StreamingEpisodeDataset(Dataset):
             # DISTINCT episodes (each once per pass over the eligible window), matching
             # NeMo-RL's exactly-once consumption rather than sampling with replacement
             # (only ~1-e^-r distinct coverage at reuse r; ~46% at r=0.62). Cached per
-            # (eligible-pool revision, epoch).
-            epoch = int(idx) // n
-            key = (self._eligible_revision, epoch)
-            if self._perm_cache is None or self._perm_cache[0] != key:
-                self._perm_cache = (
-                    key,
-                    np.random.default_rng(
-                        (self._seed, self._eligible_revision, epoch)
-                    ).permutation(n),
-                )
-            ref = refs[int(self._perm_cache[1][int(idx) % n])]
+            # (eligible-pool content digest, epoch). Keying by the digest, not by the
+            # per-process revision counter, keeps every rank on the same permutation, so the
+            # interleaved rank slices in hf_trainer._micro_rows stay disjoint.
+            if self._consume_once:
+                key = (self._eligible_digest, 0)
+                if self._perm_cache is None or self._perm_cache[0] != key:
+                    self._perm_cache = (
+                        key,
+                        np.random.default_rng(
+                            (self._seed, self._eligible_digest)
+                        ).permutation(n),
+                    )
+            else:
+                epoch = int(idx) // n
+                key = (self._eligible_digest, epoch)
+                if self._perm_cache is None or self._perm_cache[0] != key:
+                    self._perm_cache = (
+                        key,
+                        np.random.default_rng(
+                            (self._seed, self._eligible_digest, epoch)
+                        ).permutation(n),
+                    )
+            pos = int(self._perm_cache[1][int(idx) % n])
+            ref = refs[pos]
         else:
             rng = np.random.default_rng((self._seed, int(idx)))
-            ref = refs[int(rng.integers(n))]
+            pos = int(rng.integers(n))
+            ref = refs[pos]
+        if self._pending_pool_positions is not None:
+            self._pending_pool_positions.append(pos)
+        if self._consumed_ids is not None:
+            name = self._rounds[ref[0]].round_dir.name
+            self._consumed_ids.append(
+                int.from_bytes(hashlib.sha256(f"{name}:{ref[1]}".encode()).digest()[:8], "big") >> 1)
         return _episode_row(self._rounds, ref, seq_length=self._seq_length, pad_token_id=self._pad)
 
 
@@ -720,7 +1010,7 @@ class AdaptiveMixedEpisodeDataset(Dataset):
     The launch-mode floor mixer freezes the anchor row fraction from the rounds
     present at startup, but the quantity that fraction targets — the RL stream's
     mean per-episode mass — is policy-dependent: supervised tokens/episode grew
-    several-fold over long math RL runs as pass rates rose, so a frozen fraction
+    ~4x over the completed math12k runs as pass rates rose, so a frozen fraction
     under-delivers the anchor share exactly when training succeeds. This mixer
     re-derives the row fraction from the primary's CURRENT eligible pool every
     time that pool changes (streaming rescan revision), so the realized share
@@ -972,7 +1262,7 @@ class AdaptiveMixedEpisodeDataset(Dataset):
 def match_rl_anneal_horizon(rl_steps: int, launch_row_fraction: float,
                             end_row_fraction: float = 0.0, end_progress: float = 1.0) -> int:
     """Step at which a piecewise-linear anchor row-fraction schedule consumes
-    exactly ``rl_steps`` x GBS RL rows (match_rl + schedules).
+    exactly ``rl_steps`` x GBS RL rows (2026-09-05, match_rl + schedules).
 
     The row fraction runs linearly from ``launch_row_fraction`` (ra) to
     ``end_row_fraction`` (rb) over the first ``end_progress`` (q) of the horizon
@@ -1036,6 +1326,7 @@ class MultiStreamEpisodeDataset(Dataset):
         total_samples: int,
         seed: int = 1234,
         reserved_aux_tails: list[int] | None = None,
+        schedule_samples: int | None = None,
     ) -> None:
         if len(streams) < 2:
             raise ValueError("MultiStreamEpisodeDataset needs >=2 streams")
@@ -1045,6 +1336,9 @@ class MultiStreamEpisodeDataset(Dataset):
         self._tf_fns = token_fraction_fns
         self._tpe = tokens_per_ep
         self._total_samples = max(int(total_samples), 1)
+        self._schedule_samples = max(
+            int(schedule_samples if schedule_samples is not None else total_samples), 1
+        )
         self._seed = seed
         # Reserved tail per stream, mirroring AdaptiveMixedEpisodeDataset: this
         # mixer also addresses a stream by the GLOBAL training index, which wraps
@@ -1112,7 +1406,7 @@ class MultiStreamEpisodeDataset(Dataset):
         if f is not None:
             f(step)
 
-    # match_rl + anneal: set by the builder when the schedule's
+    # match_rl + anneal (2026-09-05): set by the builder when the schedule's
     # horizon was solved so the anchor share reaches zero where the RL-row
     # count matches the staged-RL budget.  ``expected_rl_rows`` is the closed
     # form the trainer uses only when no persisted counter exists at a resume.
@@ -1138,7 +1432,7 @@ class MultiStreamEpisodeDataset(Dataset):
             rows += g * (step - T)
         return int(rows)
 
-    # ---- additive mode (UNIFIED_ANCHOR_MODE=add) with a scheduled anchor.
+    # ---- additive mode (UNIFIED_ANCHOR_MODE=add) with a scheduled anchor (2026-09-24).
     # Every step keeps all GBS RL rows (the primary stream, addressed sequentially)
     # and appends anchor rows whose expected count follows the schedule: at step s,
     # progress u = s / steps and the anchor share x(u) gives, on basis "tokens", the
@@ -1168,7 +1462,7 @@ class MultiStreamEpisodeDataset(Dataset):
         cached = getattr(self, "_additive_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
-        steps = max(1, math.ceil(self._total_samples / max(int(gbs), 1)))
+        steps = max(1, math.ceil(self._schedule_samples / max(int(gbs), 1)))
         rates = np.array([self._additive_rate(s / steps, gbs, basis) for s in range(steps)])
         cumulative = np.concatenate([[0.0], np.cumsum(rates)])
         curve = (cumulative, steps, self._additive_rate(1.0, gbs, basis))
@@ -1216,7 +1510,7 @@ class MultiStreamEpisodeDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         idx = int(idx)
-        p = min(idx / self._total_samples, 1.0)
+        p = min(idx / self._schedule_samples, 1.0)
         # token fractions: entries 1.. are explicit; entry 0 (primary) is the remainder.
         # These clamps exist so arithmetic noise cannot produce a negative
         # probability, NOT to paper over a bad schedule: a spec that asks for a
@@ -1392,6 +1686,15 @@ def _anchor_holdout_exclusions(rounds, refs, holdouts, *, seed):
     matched = []
     by_path = {}
     protected_paths = {h["source_anchor"] for h in holdouts}
+    manifest_digests: dict[int, str] = {}
+
+    def _round_manifest_sha(idx: int, rnd: Round) -> str:
+        if idx not in manifest_digests:
+            manifest_digests[idx] = hashlib.sha256(
+                (rnd.round_dir / "manifest.json").read_bytes()
+            ).hexdigest()
+        return manifest_digests[idx]
+
     for i, rnd in enumerate(rounds):
         path = str(rnd.round_dir.resolve())
         if path in by_path and path in protected_paths:
@@ -1400,9 +1703,38 @@ def _anchor_holdout_exclusions(rounds, refs, holdouts, *, seed):
     for holdout in holdouts:
         match = by_path.get(holdout["source_anchor"])
         if match is None:
+            source_path = Path(holdout["source_anchor"])
+            if source_path.exists():
+                same = [
+                    (i, rnd)
+                    for i, rnd in enumerate(rounds)
+                    if os.path.samefile(rnd.round_dir, source_path)
+                ]
+                if len(same) > 1:
+                    raise ValueError(f"duplicate holdout source in anchor stream: {holdout['source_anchor']}")
+                if len(same) == 1:
+                    match = same[0]
+            else:
+                # Support container bind-mounts (/lus/eagle/... vs /eagle/...) and
+                # relocated Hugging Face downloads where source_anchor points to a
+                # path on the build host that does not exist here. Keep sibling paths
+                # under an existing local parent with a different basename unmatched.
+                parent_exists = source_path.parent.exists()
+                candidates = [
+                    (i, rnd)
+                    for i, rnd in enumerate(rounds)
+                    if (source_path.name == rnd.round_dir.name or not parent_exists)
+                    and len(rnd.index) == holdout["source_n_episodes"]
+                    and _round_manifest_sha(i, rnd) == holdout["source_manifest_sha256"]
+                ]
+                if len(candidates) > 1:
+                    raise ValueError(f"duplicate holdout source in anchor stream: {holdout['source_anchor']}")
+                if len(candidates) == 1:
+                    match = candidates[0]
+        if match is None:
             continue  # E.g. an SFT anchor evaluated on a different corpus.
         ri, rnd = match
-        digest = hashlib.sha256((rnd.round_dir / "manifest.json").read_bytes()).hexdigest()
+        digest = _round_manifest_sha(ri, rnd)
         if digest != holdout["source_manifest_sha256"] or len(rnd.index) != holdout["source_n_episodes"]:
             raise ValueError(f"holdout source identity changed: {rnd.round_dir} ({holdout['manifest_path']})")
         ids = holdout["source_episode_indices"]
@@ -1463,6 +1795,8 @@ def build_unified_datasets(
     stream_wait_minutes: int = 60,
     stop_file: str | Path | None = None,
     expected_vocab_size: int = 0,
+    packing: bool = False,
+    max_subseqs: int = 16,
     valid_refs_manifest: str | Path | None = None,
     persist_valid_refs: bool = False,
     mix_state_manifest: str | Path | None = None,
@@ -1470,8 +1804,16 @@ def build_unified_datasets(
     match_rl_steps: int = 0,
     match_rl_anneal: bool = False,
     global_batch_size: int = 0,
+    schedule_samples: int | None = None,
+    initial_round_keys: set[tuple[int, str]] | None = None,
+    consume_once: bool = False,
+    target_pool_rows: int = 0,
+    initial_consumed_state: Mapping[str, object] | None = None,
 ):
-    """Unified dataset builder (called by hf_trainer.py). Semantics: fixed or streaming RL pool,
+    """Engine-neutral unified dataset builder — shared by BOTH trainer backends.
+
+    The Megatron path wraps this in a DatasetProvider (provider.py); the HF path
+    (hf_trainer.py) calls it directly. Semantics: fixed or streaming RL pool,
     validation holdout from the initial scan only (streaming: excluded forever).
 
     Auxiliary data is blended in by TOKEN fraction (row fractions derived from
@@ -1546,6 +1888,8 @@ def build_unified_datasets(
                 f"but this run asks for {mix_basis!r}: {mix_state_path}"
             )
         frozen_rl_tokens = float(stored["rl_tokens_per_ep"])
+        if schedule_samples is None and stored.get("schedule_samples") is not None:
+            schedule_samples = int(stored["schedule_samples"])
 
     def _measure(rounds_, refs_):
         # 'supervised_tokens'/launch keeps the historical exact path (manifest fast
@@ -1640,7 +1984,12 @@ def build_unified_datasets(
             recency_window=recency_window, max_policy_age_steps=max_policy_age_steps,
             strict_policy_age=strict_policy_age, initial_trainer_step=initial_trainer_step,
             expected_vocab_size=expected_vocab_size,
-            without_replacement=without_replacement, **common,
+            without_replacement=without_replacement,
+            allowed_round_keys=initial_round_keys,
+            consume_once=consume_once,
+            target_pool_rows=target_pool_rows,
+            initial_consumed_state=initial_consumed_state,
+            **common,
         )
         stream_recency_note = train_ds.recency_summary
         # Measure the pool the sampler will actually draw from.  With a recency
@@ -1655,7 +2004,9 @@ def build_unified_datasets(
         # its `_rounds` can be longer than the caller's earlier scan whenever a
         # generator finalized a round in between -- and then an eligible ref
         # addresses a round the caller never saw.  Pairing the dataset's refs
-        # with the caller's `rounds` raised IndexError.  The online path has always paired
+        # with the caller's `rounds` raised IndexError and killed two arms of
+        # the 20-arm mix-schedule campaign (allocation 7316831, slots 08/11)
+        # about thirteen minutes in.  The online path has always paired
         # `_primary._rounds` with `_primary._eligible_refs`; launch mode now
         # does the same.
         _eligible = list(getattr(train_ds, "_eligible_refs", []) or [])
@@ -1697,17 +2048,19 @@ def build_unified_datasets(
     # once, persist it beside the validation-holdout manifest, and have every
     # later reader take the stored value.
     if frozen_rl_tokens is None and mix_state_path is not None and persist_mix_state:
-        _atomic_json(
-            mix_state_path,
-            {
-                "schema_version": 1,
-                "kind": "unified_launch_mix_state",
-                "mix_basis": mix_basis,
-                "mix_recalc": mix_recalc,
-                "rl_tokens_per_ep": float(rl_tokens),
-                "measured_over_episodes": len(_eligible) if streaming else None,
-            },
-        )
+        payload = {
+            "schema_version": 1,
+            "kind": "unified_launch_mix_state",
+            "mix_basis": mix_basis,
+            "mix_recalc": mix_recalc,
+            "rl_tokens_per_ep": float(rl_tokens),
+            "measured_over_episodes": len(_eligible) if streaming else None,
+        }
+        if any("sched" in a for a in aux):
+            payload["schedule_samples"] = int(
+                schedule_samples if schedule_samples is not None else train_samples
+            )
+        _atomic_json(mix_state_path, payload)
 
     anchor_note = ""
     basis_note = "" if mix_basis == "supervised_tokens" else f" basis={mix_basis}"
@@ -1840,7 +2193,7 @@ def build_unified_datasets(
             streams_ds = [train_ds] + [a["ds"] for a in aux]
             tf_fns = [lambda p: 0.0] + [a.get("sched") or as_schedule(a["const_token_f"]) for a in aux]
             tpe = [rl_tokens] + [a["tpe"] for a in aux]
-            # match_rl + anneal: one linear anneal to zero whose
+            # match_rl + anneal (2026-09-05): one linear anneal to zero whose
             # horizon is solved from the launch row fraction so the dose hits
             # zero where the RL-row count matches match_rl_steps x GBS.  The
             # schedule is re-based to end at progress 1.0 of that horizon; past
@@ -1880,10 +2233,16 @@ def build_unified_datasets(
                                 f"progress {progress:.2f}: {realized:.6f} > "
                                 f"{max_anchor_row_fraction:.6f}"
                             )
+            effective_schedule_samples = (
+                anneal_horizon * global_batch_size
+                if anneal_horizon is not None
+                else (schedule_samples if schedule_samples is not None else train_samples)
+            )
             train_ds = MultiStreamEpisodeDataset(
                 streams_ds, token_fraction_fns=tf_fns, tokens_per_ep=tpe,
                 total_samples=train_samples, seed=split_seed,
                 reserved_aux_tails=[0] + [a["reserved"] for a in aux],
+                schedule_samples=effective_schedule_samples,
             )
             descr = ", ".join(f"{a['n']}eps@{a['tpe']:.0f}tok" for a in aux)
             anchor_note = f", {len(aux)} aux stream(s) [{descr}], rl {rl_tokens:.0f}tok/ep (N-way token mix)"

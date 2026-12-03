@@ -7,10 +7,13 @@
 
 Each case runs the release trainer's main() for 6 updates on 2 CPU ranks (gloo) over a tiny fixed
 fixture (cpu_trainer.py) and compares every logged update (loss, grad norm, token counts, anchor /
-pretraining rows, KL, validation losses) with golden values recorded by running the paper's own trainer
-revision on the same fixture with the same CPU replacements:
-  controlled runs (Sec. 5.1, App. C): snapshot 8e8a4b4 (+ the App. C.8 pre+mid+RL patch);
-  real-world runs (Sec. 5.2, App. D, E): main at 3717d96.
+pretraining rows, KL, validation losses) with golden values recorded from the paper's trainer
+revisions on the same fixture with the same CPU replacements:
+  controlled runs (Sec. 5.1, App. C): snapshot 8e8a4b4 (+ the App. C.8 pre+mid+RL patch), updated
+    for the content-digest without-replacement permutation seed (_eligible_digest replacing
+    process-local _eligible_revision to eliminate cross-rank sampler drift; iteration-1 static
+    demo_nll=4.160288E+00 and pretrain_nll=4.159725E+00 remain identical to 8e8a4b4);
+  real-world runs (Sec. 5.2, App. D, E): main at 3717d96 (unchanged).
 """
 
 from __future__ import annotations
@@ -72,23 +75,24 @@ CASES = {
     "realworld_kl": {**REAL_WORLD, "UNIFIED_KL_COEF": "0.1", "UNIFIED_KL_REF_HF": "{fx}/init"},
 }
 
-# Recorded from the paper's trainer revisions (see the module docstring); timing fields removed.
+# Recorded from the paper's trainer revisions (see module docstring; controlled_* updated for
+# content-digest without-replacement seeding, realworld_* verbatim from 3717d96); timing removed.
 GOLDEN: dict[str, list[str]] = {
     'controlled_separate_alpha': [
-        "[unified-hf] iteration        1/6 | consumed samples: 16 | lm loss: 5.218451E+00 | grad norm: 0.097 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 213 | sep rl term: 3.138307E+00 | sep demo nll: 4.160288E+00 | T_rl: 191 | T_demo: 22",
-        "[unified-hf] iteration        2/6 | consumed samples: 32 | lm loss: 6.107991E+00 | grad norm: 0.093 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 209 | sep rl term: 4.028137E+00 | sep demo nll: 4.159708E+00 | T_rl: 181 | T_demo: 28",
-        "[unified-hf] iteration        3/6 | consumed samples: 48 | lm loss: 5.482525E+00 | grad norm: 0.118 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 221 | sep rl term: 3.405076E+00 | sep demo nll: 4.154897E+00 | T_rl: 202 | T_demo: 19",
-        "[unified-hf] iteration        4/6 | consumed samples: 64 | lm loss: 5.790646E+00 | grad norm: 0.116 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 215 | sep rl term: 3.712307E+00 | sep demo nll: 4.156678E+00 | T_rl: 189 | T_demo: 26",
-        "[unified-hf] iteration        5/6 | consumed samples: 80 | lm loss: 4.205158E+00 | grad norm: 0.090 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 184 | sep rl term: 2.126155E+00 | sep demo nll: 4.158006E+00 | T_rl: 164 | T_demo: 20",
-        "[unified-hf] iteration        6/6 | consumed samples: 96 | lm loss: 7.129349E+00 | grad norm: 0.114 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 188 | sep rl term: 5.047636E+00 | sep demo nll: 4.163426E+00 | T_rl: 163 | T_demo: 25",
+        "[unified-hf] iteration        1/6 | consumed samples: 16 | lm loss: 5.967439E+00 | grad norm: 0.099 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 209 | sep rl term: 3.887295E+00 | sep demo nll: 4.160288E+00 | T_rl: 187 | T_demo: 22",
+        "[unified-hf] iteration        2/6 | consumed samples: 32 | lm loss: 4.986268E+00 | grad norm: 0.089 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 213 | sep rl term: 2.906563E+00 | sep demo nll: 4.159409E+00 | T_rl: 185 | T_demo: 28",
+        "[unified-hf] iteration        3/6 | consumed samples: 48 | lm loss: 5.080790E+00 | grad norm: 0.133 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 188 | sep rl term: 3.003949E+00 | sep demo nll: 4.153684E+00 | T_rl: 169 | T_demo: 19",
+        "[unified-hf] iteration        4/6 | consumed samples: 64 | lm loss: 4.593480E+00 | grad norm: 0.097 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 251 | sep rl term: 2.515306E+00 | sep demo nll: 4.156348E+00 | T_rl: 225 | T_demo: 26",
+        "[unified-hf] iteration        5/6 | consumed samples: 80 | lm loss: 5.416846E+00 | grad norm: 0.095 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 182 | sep rl term: 3.337410E+00 | sep demo nll: 4.158872E+00 | T_rl: 162 | T_demo: 20",
+        "[unified-hf] iteration        6/6 | consumed samples: 96 | lm loss: 4.861341E+00 | grad norm: 0.093 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 193 | sep rl term: 2.779707E+00 | sep demo nll: 4.163268E+00 | T_rl: 168 | T_demo: 25",
     ],
     'controlled_pre_mid_rl': [
-        "[unified-hf] iteration        1/6 | consumed samples: 16 | lm loss: 3.336609E+00 | grad norm: 0.064 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 237 | interval tokens rl/demo/pretrain: 191/22/24 | demo nll: 4.160288E+00 | pretrain nll: 4.159725E+00 | pretrain rows added: 3",
-        "[unified-hf] iteration        2/6 | consumed samples: 32 | lm loss: 4.057107E+00 | grad norm: 0.059 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 233 | interval tokens rl/demo/pretrain: 181/28/24 | demo nll: 4.159745E+00 | pretrain nll: 4.156497E+00 | pretrain rows added: 3",
-        "[unified-hf] iteration        3/6 | consumed samples: 48 | lm loss: 3.537367E+00 | grad norm: 0.066 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 245 | interval tokens rl/demo/pretrain: 202/19/24 | demo nll: 4.154805E+00 | pretrain nll: 4.162163E+00 | pretrain rows added: 3",
-        "[unified-hf] iteration        4/6 | consumed samples: 64 | lm loss: 3.805508E+00 | grad norm: 0.066 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 239 | interval tokens rl/demo/pretrain: 189/26/24 | demo nll: 4.156316E+00 | pretrain nll: 4.160921E+00 | pretrain rows added: 3",
-        "[unified-hf] iteration        5/6 | consumed samples: 80 | lm loss: 2.555837E+00 | grad norm: 0.052 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 208 | interval tokens rl/demo/pretrain: 164/20/24 | demo nll: 4.158105E+00 | pretrain nll: 4.156679E+00 | pretrain rows added: 3",
-        "[unified-hf] iteration        6/6 | consumed samples: 96 | lm loss: 4.842272E+00 | grad norm: 0.082 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 212 | interval tokens rl/demo/pretrain: 163/25/24 | demo nll: 4.162944E+00 | pretrain nll: 4.157810E+00 | pretrain rows added: 3",
+        "[unified-hf] iteration        1/6 | consumed samples: 16 | lm loss: 3.941132E+00 | grad norm: 0.067 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 233 | interval tokens rl/demo/pretrain: 187/22/24 | demo nll: 4.160288E+00 | pretrain nll: 4.159725E+00 | pretrain rows added: 3",
+        "[unified-hf] iteration        2/6 | consumed samples: 32 | lm loss: 3.180985E+00 | grad norm: 0.058 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 237 | interval tokens rl/demo/pretrain: 185/28/24 | demo nll: 4.159350E+00 | pretrain nll: 4.156425E+00 | pretrain rows added: 3",
+        "[unified-hf] iteration        3/6 | consumed samples: 48 | lm loss: 3.237644E+00 | grad norm: 0.076 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 212 | interval tokens rl/demo/pretrain: 169/19/24 | demo nll: 4.153872E+00 | pretrain nll: 4.161935E+00 | pretrain rows added: 3",
+        "[unified-hf] iteration        4/6 | consumed samples: 64 | lm loss: 2.813716E+00 | grad norm: 0.045 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 275 | interval tokens rl/demo/pretrain: 225/26/24 | demo nll: 4.155552E+00 | pretrain nll: 4.160163E+00 | pretrain rows added: 3",
+        "[unified-hf] iteration        5/6 | consumed samples: 80 | lm loss: 3.512446E+00 | grad norm: 0.056 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 206 | interval tokens rl/demo/pretrain: 162/20/24 | demo nll: 4.159193E+00 | pretrain nll: 4.158445E+00 | pretrain rows added: 3",
+        "[unified-hf] iteration        6/6 | consumed samples: 96 | lm loss: 3.091286E+00 | grad norm: 0.049 | lr: 1.000E-03 | anchor rows added: 2 | loss tokens: 217 | interval tokens rl/demo/pretrain: 168/25/24 | demo nll: 4.163036E+00 | pretrain nll: 4.155573E+00 | pretrain rows added: 3",
     ],
     'realworld_kl': [
         "[unified-hf] validation @ 0: lm loss 2.372033 | midtrain lm 4.161889",

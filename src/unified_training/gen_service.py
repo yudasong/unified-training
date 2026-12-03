@@ -43,7 +43,9 @@ from unified_training.rollout_common import (  # noqa: E402
     mean_pass_at_ks,
     prompt_template,
     response_token_budget,
+    rollout_request_seeds,
     select_prompt_shard,
+    should_generate_next_batch,
     truncated_without_eos,
     weight_groups,
     write_episode_round,
@@ -84,9 +86,16 @@ MAX_BATCHES = int(os.environ.get("UNIFIED_MAX_BATCHES", "0"))  # 0 = until MAX_S
 MAX_SECONDS = float(os.environ.get("UNIFIED_MAX_SECONDS", "0"))  # 0 = unlimited
 FORCE_RELOAD = os.environ.get("UNIFIED_FORCE_RELOAD", "0") == "1"  # test knob: reload every batch
 STOP_AFTER_RELOADS = int(os.environ.get("UNIFIED_STOP_AFTER_RELOADS", "0"))  # test knob: 0 = never
+WRAP_PASS_BOUNDARY = os.environ.get("UNIFIED_WRAP_PASS_BOUNDARY", "0") == "1"
+GEN_BACKPRESSURE = os.environ.get("UNIFIED_GEN_BACKPRESSURE", "0") == "1"
+ENFORCE_EAGER = os.environ.get("UNIFIED_ENFORCE_EAGER", "1") == "1"
 TAG = os.environ.get("UNIFIED_GEN_TAG") or str(os.getpid())
 GEN_RANK = int(os.environ.get("UNIFIED_GEN_RANK", "0"))
 GEN_WORLD = int(os.environ.get("UNIFIED_GEN_WORLD", "1"))
+_ROLLOUT_SEED_RAW = os.environ.get("UNIFIED_ROLLOUT_SEED", "").strip()
+ROLLOUT_SEED: int | None = int(_ROLLOUT_SEED_RAW) if _ROLLOUT_SEED_RAW else None
+if ROLLOUT_SEED is not None and ROLLOUT_SEED < 0:
+    raise ValueError(f"UNIFIED_ROLLOUT_SEED must be non-negative, got {ROLLOUT_SEED}")
 REWARD_MODE = validate_reward_mode(os.environ.get("UNIFIED_REWARD_MODE", LAST_NUMBER))
 # UNIFIED_PROMPT_TEMPLATE: "chatml" (default, CHAT_TEMPLATE + "<|im_end|>" stop) or
 #   "raw" (question verbatim, EOS-only stop), see rollout_common.PROMPT_TEMPLATES.
@@ -172,11 +181,12 @@ llm = LLM(
     dtype="bfloat16",
     gpu_memory_utilization=GPU_MEM_UTIL,
     max_model_len=MAX_MODEL_LEN,
-    enforce_eager=True,
+    enforce_eager=ENFORCE_EAGER,
     enable_prefix_caching=True,
     trust_remote_code=True,
     logprobs_mode="processed_logprobs",
     worker_extension_cls="unified_training.vllm_ext.UnifiedWorkerExtension",
+    **({} if ROLLOUT_SEED is None else {"seed": ROLLOUT_SEED}),
 )
 tok = llm.get_tokenizer()
 STOP_TOKEN_IDS = [tok.eos_token_id] if tok.eos_token_id is not None else None
@@ -187,8 +197,10 @@ def _prompt_ids(row) -> list[int]:
 
 
 def _sampling_params(*, n: int, temperature: float, top_p: float, top_k: int | None,
-                     max_tokens: int = MAX_TOKENS) -> SamplingParams:
+                     max_tokens: int = MAX_TOKENS, seed: int | None = None) -> SamplingParams:
     kwargs = {} if top_k is None else {"top_k": top_k}
+    if seed is not None:
+        kwargs["seed"] = seed
     return SamplingParams(
         n=n,
         temperature=temperature,
@@ -219,6 +231,7 @@ def _generate_groups(
     top_p: float,
     top_k: int | None,
     repeat_prompts: bool,
+    seeds: list[int] | None = None,
 ):
     """Generate with an explicit per-request sequence-length budget.
 
@@ -227,17 +240,21 @@ def _generate_groups(
     """
     if repeat_prompts:
         prompts = [{"prompt_token_ids": ids} for ids in prompt_ids for _ in range(n)]
+        seed_iter = iter(seeds) if seeds is not None else None
         params = [
             _sampling_params(n=1, temperature=temperature, top_p=top_p, top_k=top_k,
-                             max_tokens=_response_budget(ids))
+                             max_tokens=_response_budget(ids),
+                             seed=None if seed_iter is None else next(seed_iter))
             for ids in prompt_ids
             for _ in range(n)
         ]
     else:
         prompts = [{"prompt_token_ids": ids} for ids in prompt_ids]
+        seed_iter = iter(seeds) if seeds is not None else None
         params = [
             _sampling_params(n=n, temperature=temperature, top_p=top_p, top_k=top_k,
-                             max_tokens=_response_budget(ids))
+                             max_tokens=_response_budget(ids),
+                             seed=None if seed_iter is None else next(seed_iter))
             for ids in prompt_ids
         ]
     return llm.generate(prompts, params)
@@ -273,6 +290,7 @@ _progress_identity = {
     "chunk": CHUNK,
     "n_prompts": len(rows),
     "prompts_sha256": PROMPTS_SHA256,
+    **({"wrap_pass_boundary": True} if WRAP_PASS_BOUNDARY else {}),
 }
 _cursor_file = PROGRESS / "cursor.json"
 
@@ -327,11 +345,28 @@ print(
     f"chunk={CHUNK} resume_local_batch={batch} reward={REWARD_MODE} "
     f"template={PROMPT_TEMPLATE_NAME} stop={STOP_STRINGS} stop_token_ids={STOP_TOKEN_IDS} "
     f"require_eos={int(REQUIRE_EOS)} maxrl_baseline={int(MAXRL_BASELINE)} "
+    f"rollout_seed={ROLLOUT_SEED} "
     f"G={G} max_tokens={MAX_TOKENS} max_model_len={MAX_MODEL_LEN} temp={TEMP} top_k={TOP_K} top_p={TOP_P}",
     flush=True,
 )
 produced = 0
 reloads = 0
+_my_rounds: dict[int, tuple[str, int, int]] = {}
+if GEN_BACKPRESSURE and batch > 0:
+    for _prev_b in range(max(0, batch - 8), batch):
+        _prev_dir = _round_dir(_prev_b)
+        _prev_mf = _prev_dir / "manifest.json"
+        if (_prev_dir / "DONE").exists() and _prev_mf.is_file():
+            try:
+                _mf = json.loads(_prev_mf.read_text())
+                _my_rounds[_prev_b] = (
+                    _prev_dir.name,
+                    int(_mf.get("policy_version", 0)),
+                    int(_mf.get("n_episodes", 0)),
+                )
+            except (OSError, ValueError, TypeError):
+                pass
+_stream_progress_file = RUN_DIR / "trainer_hf" / "stream_progress.json"
 while True:
     if STOP_FILE.exists():
         print(f"[gen] stop requested through {STOP_FILE}", flush=True)
@@ -346,14 +381,50 @@ while True:
         print(f"[gen] reached UNIFIED_MAX_SECONDS={MAX_SECONDS:.0f}", flush=True)
         break
 
-    new_dir, new_ver = newest_policy()
+    if GEN_BACKPRESSURE:
+        _bp_stop = False
+        while True:
+            if STOP_FILE.exists():
+                print(f"[gen] stop requested through {STOP_FILE}", flush=True)
+                _bp_stop = True
+                break
+            if STOP_AFTER_RELOADS and reloads >= STOP_AFTER_RELOADS:
+                print(f"[gen] reached UNIFIED_STOP_AFTER_RELOADS={STOP_AFTER_RELOADS}", flush=True)
+                _bp_stop = True
+                break
+            if MAX_SECONDS and time.monotonic() - t0 > MAX_SECONDS:
+                print(f"[gen] reached UNIFIED_MAX_SECONDS={MAX_SECONDS:.0f}", flush=True)
+                _bp_stop = True
+                break
+            new_dir, new_ver = newest_policy()
+            _prog = None
+            if _stream_progress_file.is_file():
+                try:
+                    _prog = json.loads(_stream_progress_file.read_text())
+                except (OSError, ValueError):
+                    _prog = None
+            if should_generate_next_batch(
+                progress=_prog,
+                my_rounds=_my_rounds,
+                gen_rank=GEN_RANK,
+                newest_policy_ver=new_ver,
+                produced=produced,
+                chunk=CHUNK,
+                g=G,
+            ):
+                break
+            time.sleep(0.1)
+        if _bp_stop:
+            break
+    else:
+        new_dir, new_ver = newest_policy()
     if new_ver > policy_ver or (FORCE_RELOAD and produced > 0):
         reload_policy(new_dir, new_ver)
         policy_dir, policy_ver = new_dir, new_ver
         reloads += 1
 
     pass_num, selected_indices = select_prompt_shard(
-        len(rows), batch, CHUNK, GEN_RANK, GEN_WORLD
+        len(rows), batch, CHUNK, GEN_RANK, GEN_WORLD, wrap_pass=WRAP_PASS_BOUNDARY
     )
     global_chunk = _global_chunk(batch)
     chunks_per_pass = (len(rows) + CHUNK - 1) // CHUNK
@@ -369,6 +440,13 @@ while True:
     chunk_rows = [row for _index, row, _ids in eligible]
     prompt_ids = [ids for _index, _row, ids in eligible]
     budgets = [_response_budget(ids) for ids in prompt_ids]
+    request_seeds = rollout_request_seeds(
+        ROLLOUT_SEED,
+        global_chunk=global_chunk,
+        group_ids=[int(r.get("source_index", chunk_indices[gid])) for gid, r in enumerate(chunk_rows)],
+        n=G,
+        repeat_prompts=REPEAT_PROMPTS,
+    )
     generation_start = time.monotonic()
     outs = (
         _generate_groups(
@@ -378,6 +456,7 @@ while True:
             top_p=TOP_P,
             top_k=TOP_K,
             repeat_prompts=REPEAT_PROMPTS,
+            seeds=request_seeds,
         )
         if prompt_ids
         else []
@@ -517,6 +596,11 @@ while True:
         raise FileExistsError(f"refusing to replace existing round {out_dir}")
     os.replace(staging_dir, out_dir)
     _commit_cursor(batch + 1)
+    if GEN_BACKPRESSURE:
+        _my_rounds[batch] = (out_dir.name, int(policy_ver), int(manifest["n_episodes"]))
+        if len(_my_rounds) > 16:
+            for _old_b in sorted(_my_rounds)[:-16]:
+                _my_rounds.pop(_old_b, None)
     print(
         f"[gen] batch {batch} q{global_chunk} (pass {pass_num}, v{policy_ver}): "
         f"{len(chunk_rows)}/{len(selected_indices)} eligible prompts | "

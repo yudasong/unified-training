@@ -61,3 +61,36 @@ def test_resolved_env(row):
     assert (env["UNIFIED_GBS"], env["UNIFIED_G"], env["UNIFIED_LR"], env["UNIFIED_ADAM_BETA2"], env["UNIFIED_WD"],
             env["UNIFIED_MAX_TOKENS"], env["UNIFIED_WARMUP_ITERS"], env["UNIFIED_MAXRL_BASELINE"]) == (
             "512", "16", "1e-5", "0.999", "0.01", "1280", "0", "0")  # fmt: skip
+
+
+@pytest.mark.parametrize("layout,gen_world,chunk,window", [
+    ("colocated1", 1, 32, 1),
+    ("colocated2", 2, 16, 2),
+    ("colocated4", 4, 8, 4),
+    ("split8", 4, 8, 4),
+])
+def test_layouts_satisfy_strict_batch_capacity(layout, gen_world, chunk, window):
+    from unified_training.config_validation import validate_strict_batch_capacity
+
+    files = [X / "configs" / f for f in ("common.env", "base.env", "init/mixed-2.14B.env",
+                                          "mix/m16.env", "recipe/unified.env", "seed/s1234.env",
+                                          f"layout/{layout}.env")]
+    script = "set -a; " + "; ".join(f"source {f}" for f in files) + "; env"
+    env = dict(os.environ, DATA_DIR="/D", CKPT_DIR="/C")
+    env.pop("NL_TOWER_WORKDIR", None)
+    out = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True).stdout
+    resolved = dict(line.split("=", 1) for line in out.splitlines() if line.startswith("UNIFIED_"))
+    resolved["UNIFIED_GEN_WORLD"] = str(gen_world)
+    assert int(resolved["UNIFIED_CHUNK"]) == chunk
+    assert int(resolved["UNIFIED_RECENCY_WINDOW"]) == window
+    min_rows = validate_strict_batch_capacity(
+        resolved,
+        gbs=int(resolved["UNIFIED_GBS"]),
+        strict_policy_age=resolved["UNIFIED_STRICT_POLICY_AGE"] == "1",
+        without_replacement=resolved["UNIFIED_WITHOUT_REPLACEMENT"] == "1",
+        recency_window=int(resolved["UNIFIED_RECENCY_WINDOW"]),
+        generator_world=gen_world,
+        anchor_mode=resolved["UNIFIED_ANCHOR_MODE"],
+        has_anchors=True,
+    )
+    assert min_rows == 512

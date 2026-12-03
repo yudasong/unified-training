@@ -21,6 +21,7 @@ per-prompt groups of (token_ids, text, finished) completions.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Iterable, Sequence
@@ -100,6 +101,41 @@ def mean_pass_at_ks(
     return {k: totals[k] / len(correctness_groups) for k in normalized_ks}
 
 
+def rollout_request_seeds(
+    rollout_seed: int | None,
+    *,
+    global_chunk: int,
+    group_ids: Sequence[int],
+    n: int,
+    repeat_prompts: bool,
+) -> list[int] | None:
+    """Deterministic per-request vLLM seeds when ``UNIFIED_ROLLOUT_SEED`` is set.
+
+    Keyed by ``(rollout_seed, global_chunk, group_id, sample_idx)`` so seeds are
+    distinct across prompts/samples/chunks and independent of ``UNIFIED_GEN_WORLD``.
+    Returns ``None`` when ``rollout_seed`` is ``None`` (preserving unseeded behavior).
+    """
+    if rollout_seed is None:
+        return None
+    if isinstance(rollout_seed, bool) or int(rollout_seed) < 0:
+        raise ValueError(f"UNIFIED_ROLLOUT_SEED must be a non-negative integer, got {rollout_seed!r}")
+    if n <= 0:
+        raise ValueError(f"samples per prompt n must be positive, got {n}")
+    base = int(rollout_seed)
+    chunk = int(global_chunk)
+    seeds: list[int] = []
+    if repeat_prompts:
+        for gid in group_ids:
+            for sample in range(n):
+                digest = hashlib.sha256(f"{base}:{chunk}:{int(gid)}:{sample}".encode()).digest()
+                seeds.append(int.from_bytes(digest[:4], "big") & 0x7FFFFFFF)
+    else:
+        for gid in group_ids:
+            digest = hashlib.sha256(f"{base}:{chunk}:{int(gid)}:group".encode()).digest()
+            seeds.append(int.from_bytes(digest[:4], "big") & 0x7FFFFFFF)
+    return seeds
+
+
 def extract_answer(text: str) -> str:
     """Final-number extraction — must stay identical to eval_hf*.py."""
     m = re.findall(r"####\s*(-?[\d,]+)", text) or re.findall(r"(-?[\d][\d,]*\.?\d*)", text)
@@ -129,6 +165,8 @@ def select_prompt_shard(
     limit: int,
     rank: int,
     world: int,
+    *,
+    wrap_pass: bool = False,
 ) -> tuple[int, list[int]]:
     """Select one deterministic, disjoint prompt chunk for a producer rank.
 
@@ -137,8 +175,12 @@ def select_prompt_shard(
     rank``, so all producer ranks cover each pass exactly once without needing
     to run at the same speed or coordinate through shared mutable state.
 
-    Returns ``(pass_number, indices)``. A chunk never crosses a pass boundary;
-    the last chunk of a pass can therefore contain fewer than ``limit`` rows.
+    Returns ``(pass_number, indices)``. By default (``wrap_pass=False``), a chunk
+    never crosses a pass boundary, so the last chunk of a pass can contain fewer
+    than ``limit`` rows. When ``wrap_pass=True``, chunks wrap continuously into
+    the next pass's deterministic shuffle so every chunk has exactly ``limit``
+    prompts and the global prompt stream is invariant to ``world``/``limit``
+    splits at fixed ``world * limit``.
     Callers must persist ``local_batch`` across process restarts.
     """
     if n_prompts <= 0:
@@ -152,12 +194,78 @@ def select_prompt_shard(
     if not 0 <= rank < world:
         raise ValueError(f"rank must satisfy 0 <= rank < world (got rank={rank}, world={world})")
 
+    if wrap_pass:
+        first = (local_batch * world + rank) * limit
+        cache: dict[int, np.ndarray] = {}
+        indices: list[int] = []
+        for pos in range(first, first + limit):
+            p, off = divmod(pos, n_prompts)
+            if p not in cache:
+                cache[p] = np.random.default_rng(p).permutation(n_prompts)
+            indices.append(int(cache[p][off]))
+        return first // n_prompts, indices
+
     chunks_per_pass = (n_prompts + limit - 1) // limit
     global_chunk = local_batch * world + rank
     pass_num, chunk_in_pass = divmod(global_chunk, chunks_per_pass)
     start = chunk_in_pass * limit
     perm = np.random.default_rng(pass_num).permutation(n_prompts)
     return pass_num, [int(i) for i in perm[start : start + limit]]
+
+
+def should_generate_next_batch(
+    *,
+    progress: dict | None,
+    my_rounds: dict[int, tuple[str, int, int]],
+    gen_rank: int,
+    newest_policy_ver: int,
+    produced: int,
+    chunk: int,
+    g: int,
+) -> bool:
+    """Deadlock-free generator backpressure decision for consume-once streaming.
+
+    ``my_rounds`` maps ``local_batch -> (round_name, policy_version, n_episodes)``.
+    Before the trainer writes ``stream_progress.json``, each rank produces up to
+    ``bootstrap_cap`` rounds (enough to cover one batch plus a 128-episode holdout).
+    Once ``progress`` is available, proceed iff either:
+      1. The trainer still needs fresh unconsumed episodes for ``next_step`` AND
+         ``newest_policy_ver >= max(0, next_step - max_policy_age_steps)``, or
+      2. Pipelining is enabled (``max_policy_age_steps >= 1``), leftover buffered
+         episodes for ``next_step + 1`` are below ``target_eps_per_rank``, AND
+         ``newest_policy_ver >= max(0, next_step + 1 - max_policy_age_steps)``.
+    """
+    if progress is None:
+        batch_eps = max(int(chunk) * int(g), 1)
+        bootstrap_cap = max(2, (batch_eps + 128 + batch_eps - 1) // batch_eps)
+        return int(produced) < bootstrap_cap
+
+    next_step = int(progress["next_step"])
+    max_age = int(progress["max_policy_age_steps"])
+    target = int(progress["target_eps_per_rank"])
+    wm = int(progress.get("watermark_batch_by_rank", {}).get(str(gen_rank), -1))
+    above = set(progress.get("consumed_above_wm", ()))
+    partial = progress.get("partial_counts", {})
+    holdout = progress.get("holdout_counts", {})
+
+    req_curr = max(0, next_step - max_age)
+    req_next = max(0, next_step + 1 - max_age)
+    u_curr = 0
+    u_next = 0
+    for b_idx, (rname, pver, neps) in my_rounds.items():
+        if b_idx <= wm or rname in above:
+            continue
+        rem = max(0, int(neps) - int(holdout.get(rname, 0)) - int(partial.get(rname, 0)))
+        if int(pver) >= req_curr:
+            u_curr += rem
+        if int(pver) >= req_next:
+            u_next += rem
+    if u_curr < target and int(newest_policy_ver) >= req_curr:
+        return True
+    leftover_next = min(u_next, max(0, u_curr - target))
+    if max_age >= 1 and leftover_next < target and int(newest_policy_ver) >= req_next:
+        return True
+    return False
 
 
 def response_token_budget(prompt_len: int, max_model_len: int, max_tokens: int) -> int:

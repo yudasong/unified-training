@@ -119,3 +119,13 @@ Paths come from `RUN_DIR`, `DATA_DIR` and `CKPT_DIR` (see `scripts/train_unified
 | `UNIFIED_TRAINER_NNODES` | 1 (L) | Trainer nodes (multi-node). |
 | `UNIFIED_TRAINER_NPROC_PER_NODE` | derived (L) | Trainer ranks per node (= number of trainer GPU ids). |
 | `UNIFIED_TRAINER_MASTER_PORT` | 29500 (L) | Rendezvous port of multi-node trainers. |
+| `UNIFIED_CONSUME_ONCE` | 0 | 1 = FIFO consume-once RL episode selection across updates (prevents cross-step duplicate draws; enabled in controlled `common.env`). |
+| `UNIFIED_GEN_BACKPRESSURE` | 0 | 1 = deadlock-free generator pacing against `trainer_hf/stream_progress.json` (prevents wasted rounds; enabled in controlled `common.env`). |
+| `UNIFIED_WRAP_PASS_BOUNDARY` | 0 | 1 = wrap generator prompt shards continuously across pass boundaries so every chunk has full `UNIFIED_CHUNK` prompts (enabled in controlled `common.env`). |
+| `UNIFIED_ENFORCE_EAGER` | 1 | 0 = enable vLLM CUDA graphs in the generator (verified pointer-safe across disk weight reloads). |
+| `UNIFIED_ROLLOUT_SEED` | unset | Non-negative integer enabling deterministic per-request vLLM sampling seeds keyed by `(seed, global_chunk, group_id, sample_idx)`. |
+| `UNIFIED_ALLOW_WITHIN_STEP_REUSE` | 0 | 1 = bypass the strict without-replacement pool-capacity check (for debugging only). |
+| `UNIFIED_SCHEDULE_ITERS` | 0 | Override the frozen schedule horizon in optimizer steps (0 = freeze `UNIFIED_TRAIN_ITERS` at step 0 in `launch-mix-state.json`). |
+| `UNIFIED_GEN_STAGGER_SEC` | 2 (L) | Seconds to stagger launching co-located generator processes on the same node. |
+| `UNIFIED_GEN_OMP_THREADS` | 4 (L) | `OMP_NUM_THREADS` for each generator process. |
+| `UNIFIED_TRAINER_OMP_THREADS` | 8 (L) | `OMP_NUM_THREADS` for the trainer process. |

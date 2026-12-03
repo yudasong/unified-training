@@ -56,8 +56,18 @@ from unified_training.checkpoint_milestones import (
     milestone_dir_name,
     preserve_checkpoint_subset,
 )
-from unified_training.dataset import StopRequested, build_eval_dataset, build_unified_datasets, streaming_primary
-from unified_training.freshness_batch import fetch_fresh_batch
+from unified_training.config_validation import (
+    ANCHOR_LOSSES,
+    resolve_anchor_loss,
+    validate_strict_batch_capacity,
+)
+from unified_training.dataset import (
+    StopRequested,
+    build_eval_dataset,
+    build_unified_datasets,
+    streaming_primary,
+)
+from unified_training.freshness_batch import _global_identity, fetch_fresh_batch
 from unified_training.hf_checkpoint import (
     BackgroundCheckpointWriter,
     commit_checkpoint_pair,
@@ -515,65 +525,28 @@ def pretrain_micro_batches(pretrain_ds, *, step: int, rows_per_step: int, world:
     return [rows[i:i + mbs] for i in range(0, len(rows), mbs)]
 
 
-# ---- anchor loss style (UNIFIED_ANCHOR_LOSS=sft|pooled) ---------------------
-ANCHOR_LOSSES = ("sft", "pooled")
+def sync_stream_rescan(stream, *, world: int, device) -> int:
+    """Collectively fold only new rounds visible to ALL DDP ranks.
 
-
-def resolve_anchor_loss(env: Mapping[str, str], *, anchor_mode: str, has_anchors: bool) -> tuple[str, float | None]:
-    """How anchor (demo) rows enter the loss; returns ``(style, alpha)``.
-
-    ``UNIFIED_ANCHOR_LOSS`` selects the style:
-
-    * ``"pooled"`` (default): one token mean over RL and anchor tokens together,
-      anchor tokens weighted by their shard weights -- the unified objective, Eq. (2)
-      of the paper. ``alpha`` is None and ``UNIFIED_SEP_SFT_ALPHA`` must be unset.
-    * ``"sft"``: the separately normalized objective of App. C.9; the anchor tokens
-      form their own term, normalised by their own global token count (computed by
-      :func:`separated_anchor_step`)::
-
-          L = sum_RL(-w log pi) / T_rl + alpha * sum_anchor(-w log pi) / T_anchor
-
-      with ``alpha = UNIFIED_SEP_SFT_ALPHA`` (1.0 when unset). Anchor tokens keep
-      their shard weights ``w``. Needs ``anchor_mode == "add"`` (anchor rows in their
-      own micro-batches) and anchors.
-    * unset or empty: ``"sft"`` when ``UNIFIED_SEP_SFT_ALPHA`` is set, else ``"pooled"``.
-
-    ``has_anchors``: the run configures anchor rows (UNIFIED_ANCHOR_DIRS or
-    UNIFIED_STREAMS_JSON). Raises ValueError for an unknown style, a non-numeric or
-    negative alpha, alpha together with ``"pooled"``, and ``"sft"`` (explicit, or
-    implied by alpha) outside add mode or without anchors. main() additionally
-    requires UNIFIED_LOSS_NORM=response_tokens and UNIFIED_KL_COEF=0 for ``"sft"``.
+    Prevents non-strict streaming ranks from diverging onto different eligible pools
+    when a newly published round becomes visible on one node before another. Uses a
+    single int32 MIN all-reduce fast path so idle steps incur zero object-gather overhead.
     """
-    style = env.get("UNIFIED_ANCHOR_LOSS", "").strip().lower()
-    alpha_raw = env.get("UNIFIED_SEP_SFT_ALPHA", "").strip()
-    if style not in ("", *ANCHOR_LOSSES):
-        raise ValueError(f"UNIFIED_ANCHOR_LOSS must be one of {ANCHOR_LOSSES}, got {style!r}")
-    alpha = None
-    if alpha_raw:
-        try:
-            alpha = float(alpha_raw)
-        except ValueError as exc:
-            raise ValueError(f"UNIFIED_SEP_SFT_ALPHA must be a number, got {alpha_raw!r}") from exc
-        if not alpha >= 0.0:
-            raise ValueError(f"UNIFIED_SEP_SFT_ALPHA must be non-negative, got {alpha}")
-    if style == "pooled":
-        if alpha is not None:
-            raise ValueError("UNIFIED_SEP_SFT_ALPHA only applies to UNIFIED_ANCHOR_LOSS=sft; unset it for pooled")
-        return "pooled", None
-    if not style and alpha is None:
-        return "pooled", None
-    source = "UNIFIED_ANCHOR_LOSS=sft" if style else "UNIFIED_SEP_SFT_ALPHA (implies UNIFIED_ANCHOR_LOSS=sft)"
-    if anchor_mode != "add":
-        raise ValueError(
-            f"{source} needs UNIFIED_ANCHOR_MODE=add (anchor rows in their own micro-batches); "
-            "replace mode shares one loss, use UNIFIED_ANCHOR_LOSS=pooled"
-        )
-    if not has_anchors:
-        raise ValueError(
-            f"{source} needs anchor rows (UNIFIED_ANCHOR_DIRS or UNIFIED_STREAMS_JSON); "
-            "without anchors there is nothing to separate"
-        )
-    return "sft", 1.0 if alpha is None else alpha
+    if world <= 1 or not (dist.is_available() and dist.is_initialized()):
+        return stream.rescan()
+    local_new = stream.scan_new_round_keys()
+    flag = torch.tensor([len(local_new)], dtype=torch.int32, device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    if int(flag.item()) == 0:
+        return 0
+    gathered: list[list[tuple[int, str]] | None] = [None] * world
+    dist.all_gather_object(gathered, local_new)
+    common = set(gathered[0] or [])
+    for items in gathered[1:]:
+        common.intersection_update(items or [])
+    if not common:
+        return 0
+    return stream.rescan(allowed_round_keys=stream._seen_round_keys | common)
 
 
 def separated_anchor_step(
@@ -831,6 +804,8 @@ def main() -> None:
     log_loss_tokens = os.environ.get("UNIFIED_LOG_LOSS_TOKENS", "0") == "1"
     # Per-stream token counts and NLLs on the log line (always on with pretraining rows).
     log_stream_tokens = os.environ.get("UNIFIED_LOG_STREAM_TOKENS", "0") == "1"
+    schedule_iters = _env("UNIFIED_SCHEDULE_ITERS", 0)
+    assert schedule_iters >= 0, schedule_iters
     assert train_top_k == -1 or train_top_k > 0, train_top_k
     assert 0.0 < train_top_p <= 1.0, train_top_p
     assert train_temperature > 0.0, train_temperature
@@ -947,12 +922,45 @@ def main() -> None:
         match_rl_steps=match_rl_steps,
         match_rl_anneal=match_rl_anneal,
         global_batch_size=gbs,
+        schedule_samples=(schedule_iters * gbs if schedule_iters > 0 else None),
     )
+    min_strict_pool_rows = validate_strict_batch_capacity(
+        os.environ,
+        gbs=gbs,
+        strict_policy_age=strict_policy_age,
+        without_replacement=dataset_args["without_replacement"],
+        recency_window=dataset_args["recency_window"],
+        generator_world=generator_world,
+        anchor_mode=anchor_mode,
+        max_anchor_row_fraction=dataset_args["max_anchor_row_fraction"],
+        has_anchors=bool(
+            anchor_dirs
+            or streams_spec
+            or dataset_args["anchor_token_fraction"] > 0
+            or dataset_args["anchor_fraction"] > 0
+        ),
+    )
+    consume_once = os.environ.get("UNIFIED_CONSUME_ONCE", "0") == "1"
+    gen_backpressure = os.environ.get("UNIFIED_GEN_BACKPRESSURE", "0") == "1"
+    initial_consumed_state = None
+    if consume_once and step > 0:
+        consumed_path = state_dir / f"consumed_{step:07d}.json"
+        if not consumed_path.is_file():
+            raise RuntimeError(
+                f"refusing a consume-once streaming resume without {consumed_path}"
+            )
+        initial_consumed_state = json.loads(consumed_path.read_text())
+    if consume_once:
+        dataset_args["consume_once"] = True
+        dataset_args["target_pool_rows"] = min_strict_pool_rows
+        dataset_args["initial_consumed_state"] = initial_consumed_state
     # Rank zero freezes the initial streaming holdout before the other ranks
-    # scan the growing round directory. Every rank then loads the same manifest.
+    # scan the growing round directory. Every rank then loads the same manifest
+    # and the same initial round set so non-strict ranks start on one pool.
     # A stop requested while rank zero still waits for the first rounds (e.g. the generators failed to start)
     # ends every rank before the first update; nothing in RUN_DIR changes.
     stop_before_start = torch.zeros(1, device=device, dtype=torch.int32)
+    initial_round_keys_payload: list[list[tuple[int, str]] | None] = [None]
     if is_rank0:
         try:
             train_ds, valid_ds, banner = build_unified_datasets(
@@ -960,6 +968,9 @@ def main() -> None:
                 persist_valid_refs=(step == 0 and valid_samples > 0),
                 persist_mix_state=(step == 0),
             )
+            r0_stream = streaming_primary(train_ds)
+            if r0_stream is not None:
+                initial_round_keys_payload[0] = sorted(r0_stream._seen_round_keys)
         except StopRequested as exc:
             print(f"[unified-hf] stop requested: {exc}; exiting before the first update", flush=True)
             stop_before_start.fill_(1)
@@ -967,14 +978,25 @@ def main() -> None:
     if stop_before_start.item():
         dist.destroy_process_group()
         return
+    if streaming_enabled and world > 1:
+        dist.broadcast_object_list(initial_round_keys_payload, src=0)
     if not is_rank0:
+        init_keys = (
+            set(initial_round_keys_payload[0])
+            if initial_round_keys_payload[0] is not None
+            else None
+        )
         train_ds, valid_ds, banner = build_unified_datasets(
             **dataset_args,
             persist_valid_refs=False,
+            initial_round_keys=init_keys,
         )
     if is_rank0:
         print(banner, flush=True)
     primary_stream = streaming_primary(train_ds)
+    if primary_stream is not None:
+        # Disable mid-batch rescans inside __getitem__; step-boundary rescans keep all ranks aligned.
+        primary_stream.set_auto_rescan(False)
     if (strict_policy_age or refresh_rounds_every_step) and primary_stream is None:
         raise ValueError("strict freshness/per-step refresh requires a streaming primary RL dataset")
     if max_policy_age_steps and not hasattr(train_ds, "set_trainer_step"):
@@ -987,6 +1009,32 @@ def main() -> None:
             print(f"[unified-hf] max_policy_age_steps={max_policy_age_steps}: rounds from a policy more than "
                   f"{max_policy_age_steps} steps behind the trainer are excluded "
                   + ("(strict: no stale fallback)" if strict_policy_age else "(newest round per generator kept)"), flush=True)
+
+    def _atomic_write_json(path: Path, payload: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.tmp-{os.getpid()}"
+        with tmp.open("w") as f:
+            json.dump(payload, f, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
+    def _write_stream_progress(next_step: int) -> None:
+        if not is_rank0 or not (gen_backpressure or consume_once) or primary_stream is None:
+            return
+        if not hasattr(primary_stream, "export_backpressure_progress"):
+            return
+        target_per_rank = max(1, (min_strict_pool_rows + max(generator_world, 1) - 1) // max(generator_world, 1))
+        payload = primary_stream.export_backpressure_progress(
+            next_step=next_step,
+            max_policy_age_steps=max_policy_age_steps,
+            target_eps_per_rank=target_per_rank,
+            generator_world=generator_world,
+        )
+        _atomic_write_json(state_dir / "stream_progress.json", payload)
+
+    _write_stream_progress(step)
 
     rl_rows = train_ds
     if consumed_age_interval and is_rank0:
@@ -1281,6 +1329,14 @@ def main() -> None:
             model.save_pretrained(staged, state_dict=cpu_state, safe_serialization=True)
             tokenizer.save_pretrained(staged)
             publish_policy_snapshot(staged_policy=staged, final_policy=final)
+            if keep_policies > 0:
+                kept = sorted(d for d in policies.glob("v*") if (d / "DONE").exists())
+                for old in kept[:-keep_policies]:
+                    if old.name == "v0000000":
+                        continue
+                    if (state_dir / f"opt_{old.name[1:]}.pt").exists():
+                        continue
+                    shutil.rmtree(old, ignore_errors=True)
             print(f"[unified-hf] published policy v{at_step:07d} (weights only)", flush=True)
 
         publish_writer.start(_write, description=f"publish-v{at_step:07d} to {final}")
@@ -1302,6 +1358,11 @@ def main() -> None:
             model.save_pretrained(staged_pol, safe_serialization=True)
             tokenizer.save_pretrained(staged_pol)
             torch.save(opt.state_dict(), staged_opt)
+            if consume_once and primary_stream is not None and hasattr(primary_stream, "export_consumed_state"):
+                _atomic_write_json(
+                    state_dir / f"consumed_{at_step:07d}.json",
+                    primary_stream.export_consumed_state(),
+                )
             commit_checkpoint_pair(
                 staged_policy=staged_pol,
                 staged_optimizer=staged_opt,
@@ -1314,6 +1375,8 @@ def main() -> None:
                 preserve_eval_milestone(at_step, pol)
             for old in sorted(state_dir.glob("opt_*.pt"))[:-2]:
                 old.unlink()
+            for old in sorted(state_dir.glob("consumed_*.json"))[:-2]:
+                old.unlink(missing_ok=True)
             kept = sorted(d for d in policies.glob("v*") if (d / "DONE").exists())
             for old in kept[:-keep_policies]:
                 if old.name == "v0000000":
@@ -1510,6 +1573,7 @@ def main() -> None:
                 timeout_seconds=rollout_wait_timeout_seconds, poll_seconds=rollout_poll_seconds,
                 stop_requested=collective_stop_requested,
                 on_wait=announce_freshness_wait,
+                min_pool_rows=min_strict_pool_rows,
             )
             if rl_micro is None:
                 if step != last_saved_step:
@@ -1519,10 +1583,40 @@ def main() -> None:
             if freshness_wait_seconds and is_rank0:
                 print(f"[unified-hf] strict freshness recovered before update {step + 1}: "
                       f"blocked_seconds={freshness_wait_seconds:.3f}", flush=True)
-        elif refresh_rounds_every_step:
-            primary_stream.rescan()
-            rl_micro = [_micro_rows(rl_rows, base=base, micro=m, world=world, rank=rank, mbs=mbs)
-                        for m in range(accum)]
+            _write_stream_progress(step + 1)
+        elif primary_stream is not None:
+            rescan_step_interval = (
+                1 if refresh_rounds_every_step else max(1, dataset_args["rescan_every"] // max(gbs, 1))
+            )
+            if step % rescan_step_interval == 0:
+                sync_stream_rescan(primary_stream, world=world, device=device)
+            record_non_strict = (
+                dataset_args["without_replacement"]
+                and hasattr(primary_stream, "begin_consumption_record")
+            )
+            if record_non_strict:
+                primary_stream.begin_consumption_record()
+            try:
+                rl_micro = [_micro_rows(rl_rows, base=base, micro=m, world=world, rank=rank, mbs=mbs)
+                            for m in range(accum)]
+            finally:
+                non_strict_ids = primary_stream.end_consumption_record() if record_non_strict else None
+            if record_non_strict and (step % log_interval == 0):
+                same_pool, distinct, total = _global_identity(
+                    non_strict_ids or [], int(primary_stream.eligible_digest), device
+                )
+                primary_stream.last_batch_identity = {
+                    "step": step, "rows": total, "distinct": distinct,
+                    "pool_rows": len(primary_stream._eligible_refs),
+                    "same_pool": int(same_pool), "pool_retries": 0,
+                }
+                if is_rank0:
+                    print(
+                        f"[unified-hf] batch_identity step={step} rows={total} distinct={distinct} "
+                        f"pool_rows={len(primary_stream._eligible_refs)} same_pool={int(same_pool)} "
+                        "pool_retries=0",
+                        flush=True,
+                    )
 
         # Megatron-style global normalization. Start with the data-only denominator
         # so micro-batch gradients stay well scaled. Recomputed top-k/top-p support is

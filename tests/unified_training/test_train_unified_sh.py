@@ -49,7 +49,7 @@ def setup(tmp_path):
                    "UNIFIED_LR=1e-6\nUNIFIED_TRAIN_ITERS=100\nUNIFIED_GBS=16\nUNIFIED_MBS=2\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("UNIFIED_")}
     env.update(PYTHON=str(fake), DATA_DIR=str(data), CKPT_DIR=str(tmp_path / "ckpt"), CUDA_VISIBLE_DEVICES="0,1,2,3",
-               NODE_TMP=str(tmp_path / "node"), GEN_STOP_GRACE="30")
+               NODE_TMP=str(tmp_path / "node"), GEN_STOP_GRACE="30", UNIFIED_GEN_STAGGER_SEC="0")
     return tmp_path, cfg, env
 
 

@@ -125,8 +125,8 @@ if ((CLUSTER == 0)); then
         "is not on this node, whose GPUs are $(join "${visible[@]}") (controlled runs on 1-2 GPUs: LAYOUT=colocated1 / colocated2)"
     done
   fi
-  if [[ $ROLE != train ]]; then
-    export UNIFIED_GEN_WORLD=$((UNIFIED_GENERATOR_NNODES * ${#gen_gpus[@]}))
+  if [[ -n "${UNIFIED_GENERATOR_GPU_IDS:-}" ]]; then
+    export UNIFIED_GEN_WORLD="${UNIFIED_GEN_WORLD:-$((UNIFIED_GENERATOR_NNODES * ${#gen_gpus[@]}))}"
   fi
   if [[ $ROLE != gen ]]; then
     export UNIFIED_TRAINER_NPROC_PER_NODE=${#train_gpus[@]}
@@ -186,13 +186,20 @@ gen_pids=()
 start_generators() {
   local i gpu rank
   for i in "${!gen_gpus[@]}"; do
+    (( i > 0 )) && sleep "${UNIFIED_GEN_STAGGER_SEC:-2}"
     gpu=${gen_gpus[i]}
     rank=$((GEN_NODE_INDEX * ${#gen_gpus[@]} + i))
-    mkdir -p "$NODE_TMP/vllm-r$rank" "$NODE_TMP/triton-r$rank"
+    mkdir -p "$NODE_TMP/tmp-r$rank" "$NODE_TMP/vllm-r$rank" "$NODE_TMP/vllm-cfg-r$rank" \
+             "$NODE_TMP/triton-r$rank" "$NODE_TMP/inductor-r$rank" "$NODE_TMP/flashinfer-r$rank" \
+             "$NODE_TMP/nv-r$rank" "$NODE_TMP/xdg-cache-r$rank" "$NODE_TMP/xdg-cfg-r$rank"
     CUDA_VISIBLE_DEVICES=$gpu UNIFIED_GEN_RANK=$rank UNIFIED_GEN_TAG=$(printf 'r%02d' "$rank") \
-      VLLM_CACHE_ROOT="$NODE_TMP/vllm-r$rank" TRITON_CACHE_DIR="$NODE_TMP/triton-r$rank" \
+      TMPDIR="$NODE_TMP/tmp-r$rank" \
+      XDG_CACHE_HOME="$NODE_TMP/xdg-cache-r$rank" XDG_CONFIG_HOME="$NODE_TMP/xdg-cfg-r$rank" \
+      VLLM_CACHE_ROOT="$NODE_TMP/vllm-r$rank" VLLM_CONFIG_ROOT="$NODE_TMP/vllm-cfg-r$rank" \
+      TRITON_CACHE_DIR="$NODE_TMP/triton-r$rank" TORCHINDUCTOR_CACHE_DIR="$NODE_TMP/inductor-r$rank" \
+      FLASHINFER_WORKSPACE_BASE="$NODE_TMP/flashinfer-r$rank" CUDA_CACHE_PATH="$NODE_TMP/nv-r$rank" \
       VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_SKIP_P2P_CHECK=1 VLLM_NO_USAGE_STATS=1 \
-      OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+      OMP_NUM_THREADS=${UNIFIED_GEN_OMP_THREADS:-4} OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
       "$PYTHON" -m unified_training.gen_service >>"$RUN_DIR/logs/generator-rank$rank.log" 2>&1 &
     gen_pids+=($!)
     log "generator rank $rank on GPU $gpu (pid $!) -> logs/generator-rank$rank.log"
@@ -206,8 +213,10 @@ start_trainer() {
     : "${MASTER_ADDR:?ROLE=train with UNIFIED_TRAINER_NNODES>1 needs MASTER_ADDR}"
     rdzv=(--node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="${UNIFIED_TRAINER_MASTER_PORT:-29500}")
   fi
-  CUDA_VISIBLE_DEVICES=$UNIFIED_TRAINER_GPU_IDS OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-    TRITON_CACHE_DIR="$NODE_TMP/triton-trainer" \
+  mkdir -p "$NODE_TMP/tmp-trainer" "$NODE_TMP/triton-trainer" "$NODE_TMP/inductor-trainer"
+  CUDA_VISIBLE_DEVICES=$UNIFIED_TRAINER_GPU_IDS OMP_NUM_THREADS=${UNIFIED_TRAINER_OMP_THREADS:-8} OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    TMPDIR="$NODE_TMP/tmp-trainer" TRITON_CACHE_DIR="$NODE_TMP/triton-trainer" \
+    TORCHINDUCTOR_CACHE_DIR="$NODE_TMP/inductor-trainer" \
     "$PYTHON" -m torch.distributed.run --nnodes="$UNIFIED_TRAINER_NNODES" \
     --nproc-per-node="$UNIFIED_TRAINER_NPROC_PER_NODE" "${rdzv[@]}" \
     -m unified_training.hf_trainer >>"$RUN_DIR/logs/trainer$NODE_RANK.log" 2>&1 &
